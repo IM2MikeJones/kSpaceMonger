@@ -29,10 +29,24 @@ pub enum RemoteOs {
     Windows,
 }
 
+/// Login shell that OpenSSH runs for remote commands (not the OS).
+/// Windows boxes may use cmd.exe or PowerShell as DefaultShell — agent launch must differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteShell {
+    /// bash/sh/zsh — `exec 'path' --agent`
+    Unix,
+    /// cmd.exe expands `%VAR%` — bare `"exe" --agent` is fine; prefer `cmd.exe /c …`
+    Cmd,
+    /// PowerShell — bare `"exe" --agent` breaks (`--` operator); use `cmd.exe /c` or `& 'exe' --agent`
+    PowerShell,
+    Unknown,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProbeInfo {
     pub os: RemoteOs,
-    /// Human tip, e.g. "Linux x86_64" / "Windows AMD64".
+    pub shell: RemoteShell,
+    /// Human tip, e.g. "Linux x86_64" / "Windows AMD64 · PowerShell".
     pub label: String,
     /// Prefer user cache dir over temp.
     pub home_ok: bool,
@@ -408,11 +422,58 @@ fn linux_paths(host: &str, uname: &str) -> Result<ProbeInfo, RemoteError> {
     }
     Ok(ProbeInfo {
         os: RemoteOs::Linux,
+        shell: RemoteShell::Unix,
         label: uname.to_string(),
         home_ok,
         home_path,
         temp_path: "/tmp/kspacemonger-agent".into(),
     })
+}
+
+/// Parse Windows OpenSSH login-shell markers from probe stdout (unit-tested).
+///
+/// - cmd: `echo %COMSPEC%` expands to a path containing `cmd.exe`
+/// - PowerShell: `%COMSPEC%` stays literal; `Write-Output KSM_SHELL=powershell` works
+fn classify_windows_shell_markers(comspec_line: &str, ps_line: Option<&str>) -> RemoteShell {
+    if let Some(rest) = comspec_line
+        .trim()
+        .strip_prefix("KSM_MARKER=")
+        .map(str::trim)
+    {
+        let lower = rest.to_ascii_lowercase();
+        if lower.contains("cmd.exe") || (rest.contains('\\') && !rest.contains('%')) {
+            return RemoteShell::Cmd;
+        }
+    }
+    if ps_line.is_some_and(|l| l.contains("KSM_SHELL=powershell")) {
+        return RemoteShell::PowerShell;
+    }
+    RemoteShell::Unknown
+}
+
+fn detect_windows_ssh_shell(host: &str) -> RemoteShell {
+    let comspec = ssh_base(host)
+        .arg("echo KSM_MARKER=%COMSPEC%")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let comspec_line = comspec
+        .lines()
+        .find(|l| l.trim().starts_with("KSM_MARKER="))
+        .unwrap_or("");
+    let classified = classify_windows_shell_markers(comspec_line, None);
+    if classified == RemoteShell::Cmd {
+        return RemoteShell::Cmd;
+    }
+    let ps = ssh_base(host)
+        .arg("Write-Output KSM_SHELL=powershell")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let ps_line = ps.lines().find(|l| l.contains("KSM_SHELL=powershell"));
+    classify_windows_shell_markers(comspec_line, ps_line)
 }
 
 fn windows_probe(host: &str, uname_hint: Option<&str>) -> Result<ProbeInfo, RemoteError> {
@@ -491,8 +552,15 @@ fn windows_probe(host: &str, uname_hint: Option<&str>) -> Result<ProbeInfo, Remo
         });
     }
 
+    let shell = detect_windows_ssh_shell(host);
+    let shell_note = match shell {
+        RemoteShell::Cmd => " · cmd",
+        RemoteShell::PowerShell => " · PowerShell",
+        RemoteShell::Unknown => " · shell?",
+        RemoteShell::Unix => "",
+    };
     let label = format!(
-        "Windows {}{}",
+        "Windows {}{}{shell_note}",
         if arch.is_empty() { "AMD64" } else { &arch },
         uname_hint
             .map(|u| format!(" ({u})"))
@@ -500,6 +568,7 @@ fn windows_probe(host: &str, uname_hint: Option<&str>) -> Result<ProbeInfo, Remo
     );
     Ok(ProbeInfo {
         os: RemoteOs::Windows,
+        shell,
         label,
         home_ok,
         home_path: profile,
@@ -721,38 +790,17 @@ pub fn scan_remote(
         );
     }
 
-    let mut child = start_agent_session(&target.host, &agent_path, probe.os)?;
-    let mut stdin = child.stdin.take().ok_or_else(|| RemoteError::Agent {
-        detail: "no stdin".into(),
-    })?;
-    let stdout = child.stdout.take().ok_or_else(|| RemoteError::Agent {
-        detail: "no stdout".into(),
-    })?;
-    let mut reader = BufReader::new(stdout);
-
-    write_client(&mut stdin, &ClientMsg::Hello)?;
-    let hello = read_server(&mut reader)?;
-    match hello {
-        ServerMsg::HelloOk { version, arch: a, .. } => {
-            let mut s = status.lock().unwrap();
-            s.set(
-                "Ready",
-                "Ready",
-                "Running",
-                store,
-                format!("{} · agent {version} ({a})", target.host),
-            );
-        }
-        ServerMsg::Error { msg, .. } => {
-            let _ = child.kill();
-            return Err(RemoteError::Agent { detail: msg });
-        }
-        _ => {
-            let _ = child.kill();
-            return Err(RemoteError::Agent {
-                detail: "unexpected hello reply".into(),
-            });
-        }
+    let (mut child, mut stdin, mut reader, version, arch_label) =
+        open_agent_with_hello(&target.host, &agent_path, &probe)?;
+    {
+        let mut s = status.lock().unwrap();
+        s.set(
+            "Ready",
+            "Ready",
+            "Running",
+            store,
+            format!("{} · agent {version} ({arch_label})", target.host),
+        );
     }
 
     // Defend against any caller still holding sshfs's `/D:/` encoding.
@@ -841,15 +889,39 @@ pub fn scan_remote(
     Ok(tree)
 }
 
-fn start_agent_session(host: &str, agent_path: &str, os: RemoteOs) -> Result<Child, RemoteError> {
-    let remote_cmd = match os {
-        RemoteOs::Linux => format!("exec '{agent_path}' --agent"),
-        // Invoke the .exe directly so stdin/stdout stay on the agent (not a cmd wrapper).
+/// Candidate remote commands to start `ksm-agent --agent`, ordered for `shell`.
+///
+/// Windows: never use bare `"exe" --agent` — PowerShell treats `--` as its own operator
+/// (seen on KAC). `cmd.exe /c path --agent` works when the login shell is cmd *or* PowerShell.
+fn agent_remote_commands(agent_path: &str, os: RemoteOs, shell: RemoteShell) -> Vec<String> {
+    match os {
+        RemoteOs::Linux => vec![format!("exec '{agent_path}' --agent")],
         RemoteOs::Windows => {
-            let ag = scp_style_path(agent_path);
-            format!("\"{ag}\" --agent")
+            let fwd = scp_style_path(agent_path);
+            let back = win_cmd_path(agent_path);
+            // Prefer forms that work under both login shells; put shell-specific ones next.
+            let mut cmds = vec![
+                format!("cmd.exe /c {fwd} --agent"),
+                format!("cmd.exe /c {back} --agent"),
+                format!("cmd.exe /c \"{fwd} --agent\""),
+            ];
+            match shell {
+                RemoteShell::PowerShell | RemoteShell::Unknown => {
+                    cmds.push(format!("& '{fwd}' --agent"));
+                    cmds.push(format!("& '{back}' --agent"));
+                }
+                RemoteShell::Cmd => {
+                    // Last-resort bare path (cmd only).
+                    cmds.push(format!("\"{fwd}\" --agent"));
+                }
+                RemoteShell::Unix => {}
+            }
+            cmds
         }
-    };
+    }
+}
+
+fn spawn_agent_ssh(host: &str, remote_cmd: &str) -> Result<Child, RemoteError> {
     ssh_base(host)
         .arg(remote_cmd)
         .stdin(Stdio::piped())
@@ -859,6 +931,77 @@ fn start_agent_session(host: &str, agent_path: &str, os: RemoteOs) -> Result<Chi
         .map_err(|e| RemoteError::Agent {
             detail: format!("spawn ssh agent: {e}"),
         })
+}
+
+/// Start remote agent and complete Hello, trying shell-appropriate command forms.
+fn open_agent_with_hello(
+    host: &str,
+    agent_path: &str,
+    probe: &ProbeInfo,
+) -> Result<(Child, impl Write, BufReader<std::process::ChildStdout>, String, String), RemoteError>
+{
+    let cmds = agent_remote_commands(agent_path, probe.os, probe.shell);
+    let mut last_err: Option<RemoteError> = None;
+
+    for remote_cmd in cmds {
+        let mut child = match spawn_agent_ssh(host, &remote_cmd) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let mut stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                last_err = Some(RemoteError::Agent {
+                    detail: "no stdin".into(),
+                });
+                continue;
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                last_err = Some(RemoteError::Agent {
+                    detail: "no stdout".into(),
+                });
+                continue;
+            }
+        };
+        let mut reader = BufReader::new(stdout);
+
+        if let Err(e) = write_client(&mut stdin, &ClientMsg::Hello) {
+            let _ = child.kill();
+            last_err = Some(e);
+            continue;
+        }
+        match read_server(&mut reader) {
+            Ok(ServerMsg::HelloOk { version, arch, .. }) => {
+                return Ok((child, stdin, reader, version, arch));
+            }
+            Ok(ServerMsg::Error { msg, .. }) => {
+                let _ = child.kill();
+                last_err = Some(RemoteError::Agent { detail: msg });
+            }
+            Ok(_) => {
+                let _ = child.kill();
+                last_err = Some(RemoteError::Agent {
+                    detail: "unexpected hello reply".into(),
+                });
+            }
+            Err(e) => {
+                let _ = child.kill();
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| RemoteError::Agent {
+        detail: "could not start remote agent (no launch form worked)".into(),
+    }))
 }
 
 fn write_client(stdin: &mut impl Write, msg: &ClientMsg) -> Result<(), RemoteError> {
@@ -939,5 +1082,38 @@ mod tests {
         assert_eq!(t.remote_root, "/");
         let t = parse_sshfs_line("linuxhost:/home/user", "/mnt/remote", "fuse.sshfs").unwrap();
         assert_eq!(t.remote_root, "/home/user");
+    }
+
+    #[test]
+    fn windows_shell_markers_cmd_vs_powershell() {
+        assert_eq!(
+            classify_windows_shell_markers(
+                "KSM_MARKER=C:\\Windows\\system32\\cmd.exe",
+                None
+            ),
+            RemoteShell::Cmd
+        );
+        assert_eq!(
+            classify_windows_shell_markers("KSM_MARKER=%COMSPEC%", Some("KSM_SHELL=powershell")),
+            RemoteShell::PowerShell
+        );
+        assert_eq!(
+            classify_windows_shell_markers("KSM_MARKER=%COMSPEC%", None),
+            RemoteShell::Unknown
+        );
+    }
+
+    #[test]
+    fn windows_agent_commands_prefer_cmd_c() {
+        let cmds = agent_remote_commands(
+            r"C:\Users\x\.cache\kspacemonger\ksm-agent.exe",
+            RemoteOs::Windows,
+            RemoteShell::PowerShell,
+        );
+        assert!(cmds[0].starts_with("cmd.exe /c "));
+        assert!(cmds[0].contains("--agent"));
+        assert!(cmds.iter().any(|c| c.starts_with("& '")));
+        // Bare quoted exe must not be first (breaks PowerShell).
+        assert!(!cmds[0].starts_with('"'));
     }
 }

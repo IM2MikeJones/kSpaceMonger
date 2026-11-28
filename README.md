@@ -2,7 +2,7 @@
 
 A fast disk/folder space map for Linux, in the classic SpaceMonger style: readable colors, clear labels, and quick drill-down through directory hierarchies.
 
-**Version:** 1.1.0 (branch `v0.3`)
+**Version:** 1.1.1 (branch `v0.3`)
 
 ## What you can scan
 
@@ -12,7 +12,11 @@ A fast disk/folder space map for Linux, in the classic SpaceMonger style: readab
 | **sshfs → remote Linux** (x86_64) | Yes — headless `ksm-agent` over SSH (no FUSE walk) |
 | **sshfs → remote Windows** (x86_64) | Yes — headless `ksm-agent.exe` over SSH (no FUSE walk) |
 
-Remote scans need **working SSH** (key/agent auth suitable for BatchMode) and a **writable** home or temp directory on the remote so the agent can install. Mount / host alias names are not used to detect the OS.
+Remote scans need **working SSH** (key/agent auth suitable for BatchMode) and a **writable** home or temp directory on the remote so the agent can install. Mount / host alias names are not used to detect the OS. Windows OpenSSH may use **cmd** or **PowerShell** as the login shell — the GUI detects that and starts the agent accordingly.
+
+## What’s in 1.1.1
+
+- **Windows SSH login shell** — detect cmd vs PowerShell; start `ksm-agent.exe` via `cmd.exe /c … --agent` (works under both). Fixes remotes whose DefaultShell is PowerShell (e.g. KAC “agent closed connection”)
 
 ## What’s in 1.1.0
 
