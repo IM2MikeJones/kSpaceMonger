@@ -165,20 +165,23 @@ fn agent_candidates(windows: bool) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            // Cargo: prefer cross-built Windows agent (same crate version) over a stale
+            // copy sitting next to the GUI from an older release.
+            if windows {
+                if let Some(grand) = dir.parent() {
+                    for profile in ["release", "debug"] {
+                        for triple in ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"] {
+                            candidates.push(grand.join(triple).join(profile).join(name));
+                        }
+                    }
+                }
+            }
             // Packaged / same-folder layout (AppImage, .deb, copy next to GUI).
             candidates.push(dir.join(name));
             candidates.push(dir.join("lib").join("kspacemonger").join(name));
             if let Some(grand) = dir.parent() {
                 candidates.push(grand.join("lib").join("kspacemonger").join(name));
                 candidates.push(grand.join("libexec").join("kspacemonger").join(name));
-                // Cargo: …/target/{debug,release}/kSpaceMonger → …/target/<triple>/{release,debug}/
-                if windows {
-                    for triple in ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"] {
-                        for profile in ["release", "debug"] {
-                            candidates.push(grand.join(triple).join(profile).join(name));
-                        }
-                    }
-                }
             }
         }
     }
@@ -202,10 +205,51 @@ fn agent_candidates(windows: bool) -> Vec<PathBuf> {
     candidates
 }
 
+/// Version string for a local agent binary. Linux: run `--version`. Windows `.exe` on Linux:
+/// optional sidecar `ksm-agent.exe.ver` (written by packaging / xwin copy).
+fn local_agent_version(path: &Path) -> Option<String> {
+    let is_exe = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if is_exe {
+        let ver_path = PathBuf::from(format!("{}.ver", path.display()));
+        if let Ok(s) = std::fs::read_to_string(&ver_path) {
+            let v = s.lines().next().unwrap_or("").trim().to_string();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+        // Cannot exec PE on Linux — accept unknown only as last resort (caller decides).
+        return None;
+    }
+    let out = Command::new(path).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout)
+        .ok()
+        .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.to_string()))
+}
+
 pub fn local_agent_binary(os: RemoteOs) -> Option<PathBuf> {
-    agent_candidates(os == RemoteOs::Windows)
+    let cands: Vec<PathBuf> = agent_candidates(os == RemoteOs::Windows)
         .into_iter()
-        .find(|p| p.is_file())
+        .filter(|p| p.is_file())
+        .collect();
+    // Prefer an exact version match so we never scp a stale debug/release agent.
+    if let Some(p) = cands
+        .iter()
+        .find(|p| local_agent_version(p).as_deref() == Some(AGENT_VERSION))
+    {
+        return Some(p.clone());
+    }
+    // Windows .exe without sidecar: still allow beside-GUI / packaged path if it is the
+    // only option (deb/AppImage ship matching agents without .ver in older builds).
+    if os == RemoteOs::Windows {
+        return cands.into_iter().next();
+    }
+    None
 }
 
 fn ssh_base(host: &str) -> Command {
@@ -511,8 +555,12 @@ fn win_cmd_path(path: &str) -> String {
 pub fn ensure_agent(host: &str, probe: &ProbeInfo) -> Result<String /* remote agent path */, RemoteError> {
     let local = local_agent_binary(probe.os).ok_or_else(|| RemoteError::Deploy {
         detail: match probe.os {
-            RemoteOs::Linux => "ksm-agent binary not found next to kSpaceMonger".into(),
-            RemoteOs::Windows => "ksm-agent.exe not found next to kSpaceMonger (build Windows agent)".into(),
+            RemoteOs::Linux => format!(
+                "ksm-agent {AGENT_VERSION} not found next to kSpaceMonger (rebuild ksm-agent)"
+            ),
+            RemoteOs::Windows => format!(
+                "ksm-agent.exe {AGENT_VERSION} not found (cargo xwin build … + copy beside GUI)"
+            ),
         },
     })?;
     let (dir, agent, remote_tmp) = remote_agent_paths(probe);
@@ -629,7 +677,10 @@ pub fn ensure_agent(host: &str, probe: &ProbeInfo) -> Result<String /* remote ag
         .to_string();
     if got != AGENT_VERSION {
         return Err(RemoteError::Agent {
-            detail: format!("version mismatch after deploy ({got})"),
+            detail: format!(
+                "version mismatch after deploy (got {got}, want {AGENT_VERSION}; local {})",
+                local.display()
+            ),
         });
     }
     Ok(agent)

@@ -2,7 +2,7 @@
 
 A fast disk/folder space map for Linux, in the classic SpaceMonger style: readable colors, clear labels, and quick drill-down through directory hierarchies.
 
-**Version:** 1.0.1
+**Version:** 1.1.0 (branch `v0.3`)
 
 ## What you can scan
 
@@ -13,6 +13,12 @@ A fast disk/folder space map for Linux, in the classic SpaceMonger style: readab
 | **sshfs → remote Windows** (x86_64) | Yes — headless `ksm-agent.exe` over SSH (no FUSE walk) |
 
 Remote scans need **working SSH** (key/agent auth suitable for BatchMode) and a **writable** home or temp directory on the remote so the agent can install. Mount / host alias names are not used to detect the OS.
+
+## What’s in 1.1.0
+
+- **Folder tree sidebar** — hierarchy beside the treemap; show/hide via **View → Folder tree** or the toolbar pane button
+- **Shared selection and zoom** — click selects in both views; double-click a folder zooms both; double-click a file opens it
+- **Sidebar behaviour** — ancestors on the path; child folders collapsed until opened; files listed only under the selected folder; selecting a parent collapses a previously expanded child; auto-scroll keeps the selection visible
 
 ## What’s in 1.0.1
 
@@ -103,6 +109,6 @@ kSpaceMonger is an independent reimplementation for Linux. It is not affiliated 
 
 ## Notes
 
-- Settings: `~/.config/kspacemonger/`
+- Settings: `~/.config/kspacemonger/` (includes `show_sidebar`)
 - Optional: `kSpaceMonger --screenshot out.png [FOLDER]`
 - GitHub: https://github.com/IM2MikeJones/kSpaceMonger

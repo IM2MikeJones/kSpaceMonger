@@ -18,6 +18,8 @@ pub struct Settings {
     pub animated_zoom: bool,
     pub disable_delete: bool,
     pub auto_rescan: bool,
+    /// Left folder-tree sidebar visible.
+    pub show_sidebar: bool,
     pub window: Option<[f32; 4]>,
 }
 
@@ -65,6 +67,7 @@ impl Default for Settings {
             animated_zoom: true,
             disable_delete: false,
             auto_rescan: false,
+            show_sidebar: true,
             window: None,
         }
     }
@@ -104,6 +107,7 @@ impl Settings {
                 "animated_zoom" => s.animated_zoom = b,
                 "disable_delete" => s.disable_delete = b,
                 "auto_rescan" => s.auto_rescan = b,
+                "show_sidebar" => s.show_sidebar = b,
                 "window" => {
                     let v: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                     if v.len() == 4 {
@@ -146,7 +150,7 @@ impl Settings {
         }
         let b = |x: bool| if x { 1 } else { 0 };
         let mut t = format!(
-            "version=3\ndensity={}\nbias={}\nfolder_color={}\nfile_color={}\nshow_name_tips={}\nnametip_delay={}\nshow_info_tips={}\ninfotip_delay={}\ninfotip_flags={}\nshow_rollover_box={}\nsave_pos={}\nanimated_zoom={}\ndisable_delete={}\nauto_rescan={}\n",
+            "version=3\ndensity={}\nbias={}\nfolder_color={}\nfile_color={}\nshow_name_tips={}\nnametip_delay={}\nshow_info_tips={}\ninfotip_delay={}\ninfotip_flags={}\nshow_rollover_box={}\nsave_pos={}\nanimated_zoom={}\ndisable_delete={}\nauto_rescan={}\nshow_sidebar={}\n",
             self.density,
             self.bias,
             self.folder_color,
@@ -160,7 +164,8 @@ impl Settings {
             b(self.save_pos),
             b(self.animated_zoom),
             b(self.disable_delete),
-            b(self.auto_rescan)
+            b(self.auto_rescan),
+            b(self.show_sidebar)
         );
         if let Some(w) = self.window {
             t.push_str(&format!("window={},{},{},{}\n", w[0], w[1], w[2], w[3]));

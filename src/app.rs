@@ -8,6 +8,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke, StrokeKind,
     Vec2,
 };
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -26,6 +27,14 @@ const FIND_RING: Color32 = Color32::from_rgb(255, 193, 7);
 const FIND_RING_INNER: Color32 = Color32::from_rgb(140, 90, 0);
 /// Minimum time a type-find hit stays highlighted; keystrokes during this window are dropped.
 const FIND_MIN_HIGHLIGHT: Duration = Duration::from_millis(90);
+/// Cap on sidebar rows (path + folders + files under the selection).
+const SIDEBAR_MAX_ROWS: usize = 512;
+/// Max child folders listed when a folder is expanded.
+const SIDEBAR_EXPAND_CAP: usize = 96;
+/// Max files listed — only under the selected folder.
+const SIDEBAR_MAX_FILES: usize = 128;
+/// Approx row height for virtualized sidebar scrolling.
+const SIDEBAR_ROW_HEIGHT: f32 = 16.0;
 
 // Rainbow tiers, tables 0x42c0c0 / 0x42c0e0 / 0x42c100.
 const RAINBOW_FILL: [(u8, u8, u8); 8] = [
@@ -301,6 +310,12 @@ pub struct SpaceApp {
     /// One-shot fallback dialog text when remote open fails.
     remote_fallback: Option<String>,
     remote_fallback_seq: u64,
+    /// Expanded folder indices in the left hierarchy sidebar.
+    sidebar_expanded: HashSet<usize>,
+    /// Lazily filled largest-children lists for folders expanded beyond the treemap.
+    sidebar_extra: HashMap<usize, Vec<usize>>,
+    /// When set, scroll the sidebar so this node sits at the top (if not already visible).
+    sidebar_scroll_to: Option<usize>,
 }
 
 impl SpaceApp {
@@ -371,6 +386,9 @@ impl SpaceApp {
             remote_status: Arc::new(std::sync::Mutex::new(StatusChips::local())),
             remote_fallback: None,
             remote_fallback_seq: 0,
+            sidebar_expanded: HashSet::new(),
+            sidebar_extra: HashMap::new(),
+            sidebar_scroll_to: None,
         };
         // For the automatic check picture: a stable, non-personal folder.
         let folder = folder.or_else(|| app.shot.as_ref().map(|_| PathBuf::from("/usr")));
@@ -397,11 +415,256 @@ impl SpaceApp {
         self.find_at = None;
     }
 
-    fn set_selected(&mut self, sel: Option<usize>) {
+    /// Select a node in both the treemap and the sidebar (or clear with `None`).
+    /// Sidebar keeps only the path to the selection expanded.
+    fn select_node(&mut self, sel: Option<usize>) {
         if self.selected != sel {
             self.clear_find();
         }
         self.selected = sel;
+        if let Some(i) = sel {
+            self.sidebar_expanded.clear();
+            self.expand_sidebar_path(i);
+            self.seed_sidebar_extras();
+            self.sidebar_scroll_to = Some(i);
+        } else {
+            self.sidebar_scroll_to = None;
+        }
+    }
+
+    /// Double-click / Enter activate: folders zoom, files open.
+    fn activate_node(&mut self, idx: usize, ctx: &egui::Context) {
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        if idx >= tree.nodes.len() || tree.nodes[idx].is_free {
+            return;
+        }
+        if tree.nodes[idx].is_dir {
+            self.zoom_to(idx, ctx);
+        } else {
+            self.select_node(Some(idx));
+            self.run(Cmd::Run, ctx);
+        }
+    }
+
+    /// Zoom the treemap to `folder` and sync the sidebar (selection + path).
+    fn zoom_to(&mut self, folder: usize, ctx: &egui::Context) {
+        let valid = self.tree.as_ref().is_some_and(|t| {
+            folder < t.nodes.len() && t.nodes[folder].is_dir && !t.nodes[folder].is_free
+        });
+        if !valid {
+            return;
+        }
+        if folder != self.view_root {
+            let old = self.view_root;
+            let map = self.map_size();
+            let full = Rect::from_min_size(Pos2::ZERO, map);
+            let mut fromto = None;
+            if self.settings.animated_zoom && map.x > 4.0 && map.y > 4.0 {
+                let tree = self.tree.as_ref().unwrap();
+                if tree.is_ancestor(old, folder) {
+                    if let Some(p) = self.placed.iter().find(|p| p.node == Some(folder)) {
+                        fromto = Some((irect(p.rect), full));
+                    }
+                } else if tree.is_ancestor(folder, old) {
+                    let new_layout =
+                        layout::layout(tree, folder, map.x as i32, map.y as i32, &self.params());
+                    if let Some(p) = new_layout.iter().find(|p| p.node == Some(old)) {
+                        fromto = Some((full, irect(p.rect)));
+                    }
+                }
+            }
+            let old_placed = self.placed.clone();
+            self.view_root = folder;
+            self.layout_key = None;
+            self.anim = fromto.map(|(from, to)| Anim {
+                from,
+                to,
+                start: Instant::now(),
+                old: old_placed,
+            });
+        }
+        self.sidebar_extra.clear();
+        self.select_node(Some(folder));
+        ctx.request_repaint();
+    }
+
+    /// Expand ancestors of `focus` and `focus` itself so the path is visible.
+    fn expand_sidebar_path(&mut self, focus: usize) {
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        if focus >= tree.nodes.len() {
+            return;
+        }
+        let mut cur = Some(focus);
+        while let Some(i) = cur {
+            self.sidebar_expanded.insert(i);
+            cur = tree.nodes[i].parent;
+        }
+    }
+
+    fn seed_sidebar_extras(&mut self) {
+        let nodes: Vec<usize> = self.sidebar_expanded.iter().copied().collect();
+        for i in nodes {
+            self.ensure_sidebar_extra(i);
+        }
+    }
+
+    /// Folder children for expanded sidebar nodes (capped). Files are handled separately.
+    fn sidebar_kids_map(&self, tree: &Tree) -> HashMap<usize, Vec<usize>> {
+        let mut kids: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut seen_edge: HashSet<(usize, usize)> = HashSet::new();
+        let mut push = |parent: usize, child: usize, kids: &mut HashMap<usize, Vec<usize>>| {
+            if child >= tree.nodes.len()
+                || !tree.nodes[child].is_dir
+                || tree.nodes[child].is_free
+            {
+                return;
+            }
+            if seen_edge.insert((parent, child)) {
+                kids.entry(parent).or_default().push(child);
+            }
+        };
+
+        for (&parent, extra) in &self.sidebar_extra {
+            for &c in extra {
+                push(parent, c, &mut kids);
+            }
+        }
+
+        // Path spine to the view (and selection) so zoomed-in trees stay connected.
+        for &tip in &[self.view_root, self.selected.unwrap_or(self.view_root)] {
+            let mut cur = Some(tip);
+            while let Some(i) = cur {
+                if let Some(parent) = tree.nodes.get(i).and_then(|n| n.parent) {
+                    push(parent, i, &mut kids);
+                    cur = Some(parent);
+                } else {
+                    break;
+                }
+            }
+        }
+        kids
+    }
+
+    fn ensure_sidebar_extra(&mut self, idx: usize) {
+        if self.sidebar_extra.contains_key(&idx) {
+            return;
+        }
+        let Some(tree) = &self.tree else { return };
+        if idx >= tree.nodes.len() || !tree.nodes[idx].is_dir {
+            return;
+        }
+        self.sidebar_extra
+            .insert(idx, top_folders_by_size(tree, idx, SIDEBAR_EXPAND_CAP));
+    }
+
+    /// Folder that may list files in the sidebar: the selected folder, or the parent of a selected file.
+    fn sidebar_file_folder(&self, tree: &Tree) -> Option<usize> {
+        let sel = self.selected?;
+        if sel >= tree.nodes.len() || tree.nodes[sel].is_free {
+            return None;
+        }
+        if tree.nodes[sel].is_dir {
+            Some(sel)
+        } else {
+            tree.nodes[sel].parent
+        }
+    }
+
+    fn collect_sidebar_rows(&self, kids: &HashMap<usize, Vec<usize>>) -> Vec<(usize, u32)> {
+        let Some(tree) = &self.tree else {
+            return Vec::new();
+        };
+        if tree.nodes.is_empty() {
+            return Vec::new();
+        }
+        let file_folder = self.sidebar_file_folder(tree);
+        let mut out = Vec::with_capacity(64.min(SIDEBAR_MAX_ROWS));
+        self.collect_sidebar_rows_rec(tree, kids, file_folder, 0, 0, &mut out);
+        out
+    }
+
+    fn collect_sidebar_rows_rec(
+        &self,
+        tree: &Tree,
+        kids: &HashMap<usize, Vec<usize>>,
+        file_folder: Option<usize>,
+        idx: usize,
+        depth: u32,
+        out: &mut Vec<(usize, u32)>,
+    ) {
+        if out.len() >= SIDEBAR_MAX_ROWS || idx >= tree.nodes.len() || tree.nodes[idx].is_free {
+            return;
+        }
+        out.push((idx, depth));
+        let n = &tree.nodes[idx];
+        if !n.is_dir || !self.sidebar_expanded.contains(&idx) {
+            return;
+        }
+        if let Some(children) = kids.get(&idx) {
+            for &c in children {
+                if out.len() >= SIDEBAR_MAX_ROWS {
+                    return;
+                }
+                if c < tree.nodes.len() && tree.nodes[c].is_dir && !tree.nodes[c].is_free {
+                    self.collect_sidebar_rows_rec(tree, kids, file_folder, c, depth + 1, out);
+                }
+            }
+        }
+        // Files only under the selected folder (never under ancestors).
+        if file_folder == Some(idx) {
+            for &f in &list_sidebar_files(tree, idx, SIDEBAR_MAX_FILES) {
+                if out.len() >= SIDEBAR_MAX_ROWS {
+                    return;
+                }
+                out.push((f, depth + 1));
+            }
+        }
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.settings.show_sidebar = !self.settings.show_sidebar;
+        self.settings.save();
+    }
+
+    /// Estimate map size from the remaining central area and lay out if needed.
+    fn prefetch_layout_for_sidebar(&mut self, ui: &egui::Ui) {
+        if self.tree.is_none() {
+            return;
+        }
+        let avail = ui.available_rect_before_wrap();
+        let side = 260.0_f32;
+        let w = ((avail.width() - side).max(64.0)).floor() as i32;
+        let h = (avail.height().max(64.0)).floor() as i32;
+        let (w, h) = match self.layout_key {
+            Some((lw, lh, ..)) if lw > 4 && lh > 4 => (lw, lh),
+            _ => (w, h),
+        };
+        let key = (
+            w,
+            h,
+            self.view_root,
+            self.settings.density,
+            self.settings.bias,
+            self.show_free,
+            self.tree_gen,
+        );
+        if self.layout_key == Some(key) {
+            return;
+        }
+        let params = self.params();
+        let view_root = self.view_root;
+        let placed = self
+            .tree
+            .as_ref()
+            .map(|tree| layout::layout(tree, view_root, w, h, &params));
+        if let Some(placed) = placed {
+            self.placed = placed;
+            self.layout_key = Some(key);
+        }
     }
 
     /// Type-find: cycle visible children of the selected folder by name prefix.
@@ -597,7 +860,11 @@ impl SpaceApp {
                 }
                 self.tree = Some(tree);
                 self.view_root = view;
-                self.set_selected(None);
+                self.sidebar_extra.clear();
+                self.sidebar_expanded.clear();
+                self.expand_sidebar_path(view);
+                self.seed_sidebar_extras();
+                self.select_node(None);
                 self.hover = None;
                 self.placed.clear();
                 self.anim = None;
@@ -666,16 +933,16 @@ impl SpaceApp {
         match cmd {
             Cmd::Open => self.open_drive_dialog(),
             Cmd::Reload => self.rescan(),
-            Cmd::ZoomFull => self.set_view(0, ctx),
+            Cmd::ZoomFull => self.zoom_to(0, ctx),
             Cmd::ZoomIn => {
                 if let Some(t) = self.zoom_in_target() {
-                    self.set_view(t, ctx);
+                    self.zoom_to(t, ctx);
                 }
             }
             Cmd::ZoomOut => {
                 let p = self.tree.as_ref().and_then(|t| t.nodes[self.view_root].parent);
                 if let Some(p) = p {
-                    self.set_view(p, ctx);
+                    self.zoom_to(p, ctx);
                 }
             }
             Cmd::FreeSpace => {
@@ -713,42 +980,6 @@ impl SpaceApp {
         }
     }
 
-    /// Change the view root, animating like the original's "Animated Zoom".
-    fn set_view(&mut self, new_root: usize, ctx: &egui::Context) {
-        if new_root == self.view_root {
-            return;
-        }
-        let Some(tree) = &self.tree else { return };
-        let old = self.view_root;
-        let map = self.map_size();
-        let full = Rect::from_min_size(Pos2::ZERO, map);
-        let mut fromto = None;
-        if self.settings.animated_zoom && map.x > 4.0 && map.y > 4.0 {
-            if tree.is_ancestor(old, new_root) {
-                // zooming in: the outline grows from the folder's box to the whole map
-                if let Some(p) = self.placed.iter().find(|p| p.node == Some(new_root)) {
-                    fromto = Some((irect(p.rect), full));
-                }
-            } else if tree.is_ancestor(new_root, old) {
-                // zooming out: the outline shrinks from the whole map to where the old view goes
-                let new_layout = layout::layout(tree, new_root, map.x as i32, map.y as i32, &self.params());
-                if let Some(p) = new_layout.iter().find(|p| p.node == Some(old)) {
-                    fromto = Some((full, irect(p.rect)));
-                }
-            }
-        }
-        self.view_root = new_root;
-        if !tree.is_ancestor(new_root, self.selected.unwrap_or(new_root)) {
-            self.set_selected(None);
-        } else {
-            self.clear_find();
-        }
-        self.layout_key = None;
-        let old_placed = self.placed.clone();
-        self.anim = fromto.map(|(from, to)| Anim { from, to, start: Instant::now(), old: old_placed });
-        ctx.request_repaint();
-    }
-
     fn map_size(&self) -> Vec2 {
         match self.layout_key {
             Some((w, h, ..)) => Vec2::new(w as f32, h as f32),
@@ -770,7 +1001,7 @@ impl SpaceApp {
                     self.view_root = t.nodes[idx].parent.unwrap_or(0);
                 }
                 t.remove(idx);
-                self.set_selected(None);
+                self.select_node(None);
                 self.tree_gen += 1;
                 self.layout_key = None;
             }
@@ -797,6 +1028,287 @@ impl SpaceApp {
     }
 
     // ---------- drawing ----------
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let tip = if self.settings.show_sidebar {
+                "Hide folder tree"
+            } else {
+                "Show folder tree"
+            };
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+            draw_sidebar_icon(ui.painter(), rect, self.settings.show_sidebar);
+            let resp = resp.on_hover_text(tip);
+            if resp.clicked() {
+                self.toggle_sidebar();
+            }
+        });
+    }
+
+    fn fill_item_context_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.set_min_width(170.0);
+        let items: [(Cmd, &str); 5] = [
+            (Cmd::ZoomIn, "Zoom In"),
+            (Cmd::ZoomOut, "Zoom Out"),
+            (Cmd::ZoomFull, "Zoom Full"),
+            (Cmd::Run, "Run / Open"),
+            (Cmd::Delete, "Delete"),
+        ];
+        for (cmd, label) in items {
+            if ui.add_enabled(self.can(cmd), egui::Button::new(label)).clicked() {
+                self.run(cmd, ctx);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Open Drive...").clicked() {
+            self.run(Cmd::Open, ctx);
+            ui.close();
+        }
+        if ui.button("Rescan Drive").clicked() {
+            self.run(Cmd::Reload, ctx);
+            ui.close();
+        }
+        let mut sf = self.show_free;
+        if ui.checkbox(&mut sf, "Show Free Space").clicked() {
+            self.run(Cmd::FreeSpace, ctx);
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(self.selected.is_some(), egui::Button::new("Properties..."))
+            .clicked()
+        {
+            self.props_seq = self.next_dlg_seq();
+            self.properties = self.selected;
+            ui.close();
+        }
+    }
+
+    fn folder_tree_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Folders").strong().small());
+        });
+        ui.separator();
+        if self.tree.is_none() {
+            ui.label(egui::RichText::new("No folder open").small().weak());
+            return;
+        }
+        if let Some((w, h, ..)) = self.layout_key {
+            let key = (
+                w,
+                h,
+                self.view_root,
+                self.settings.density,
+                self.settings.bias,
+                self.show_free,
+                self.tree_gen,
+            );
+            if self.layout_key != Some(key) {
+                let params = self.params();
+                let view_root = self.view_root;
+                let placed = self
+                    .tree
+                    .as_ref()
+                    .map(|tree| layout::layout(tree, view_root, w, h, &params));
+                if let Some(placed) = placed {
+                    self.placed = placed;
+                    self.layout_key = Some(key);
+                }
+            }
+        }
+        let kids = {
+            let tree = self.tree.as_ref().unwrap();
+            self.sidebar_kids_map(tree)
+        };
+        let rows = self.collect_sidebar_rows(&kids);
+        let n_rows = rows.len();
+        let truncated = n_rows >= SIDEBAR_MAX_ROWS;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.spacing_mut().button_padding.y = 0.0;
+
+        // Keep the list inside the panel — left panel paints after the menubar, so any
+        // unclipped scroll content would draw on top of File/View.
+        let footer_reserve = if truncated { 18.0 } else { 0.0 };
+        let scroll_h = (ui.available_height() - footer_reserve).max(SIDEBAR_ROW_HEIGHT);
+        let mut scroll = egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height(scroll_h)
+            .id_salt("folder_tree_scroll");
+        let mut jump_offset: Option<f32> = None;
+        if let Some(node) = self.sidebar_scroll_to.take() {
+            let row_i = rows.iter().position(|&(idx, _)| idx == node).or_else(|| {
+                // File may be capped out of the list — scroll to its parent folder instead.
+                self.tree.as_ref().and_then(|t| {
+                    t.nodes
+                        .get(node)
+                        .and_then(|n| n.parent)
+                        .and_then(|p| rows.iter().position(|&(idx, _)| idx == p))
+                })
+            });
+            if let Some(ri) = row_i {
+                let scroll_id = ui.make_persistent_id("folder_tree_scroll");
+                let offset_y = egui::scroll_area::State::load(ui.ctx(), scroll_id)
+                    .map(|s| s.clamped_offset().y)
+                    .unwrap_or(0.0);
+                let row_top = ri as f32 * SIDEBAR_ROW_HEIGHT;
+                let row_bot = row_top + SIDEBAR_ROW_HEIGHT;
+                let visible = row_top >= offset_y - 0.5 && row_bot <= offset_y + scroll_h + 0.5;
+                if !visible {
+                    let max_off = (n_rows as f32 * SIDEBAR_ROW_HEIGHT - scroll_h).max(0.0);
+                    jump_offset = Some(row_top.clamp(0.0, max_off));
+                }
+            }
+        }
+        if let Some(off) = jump_offset {
+            // Instant jump — animated scroll was painting rows outside the clip for a frame.
+            scroll = scroll.vertical_scroll_offset(off).animated(false);
+        }
+        scroll.show_rows(ui, SIDEBAR_ROW_HEIGHT, n_rows, |ui, range| {
+            let clip = ui.clip_rect();
+            for i in range {
+                let (idx, depth) = rows[i];
+                self.folder_tree_row(ui, &ctx, idx, depth, &kids, clip);
+            }
+        });
+        if truncated {
+            ui.label(
+                egui::RichText::new("Sidebar list capped — collapse folders or zoom in")
+                    .small()
+                    .weak(),
+            );
+        }
+    }
+
+    fn folder_tree_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        idx: usize,
+        depth: u32,
+        kids: &HashMap<usize, Vec<usize>>,
+        clip: Rect,
+    ) {
+        let (name, is_dir, size, has_kids, expanded) = {
+            let Some(tree) = &self.tree else {
+                return;
+            };
+            if idx >= tree.nodes.len() || tree.nodes[idx].is_free {
+                return;
+            }
+            let n = &tree.nodes[idx];
+            let name = if depth == 0 {
+                tree.root_path.display().to_string()
+            } else {
+                n.name.clone()
+            };
+            let file_host = self.sidebar_file_folder(tree) == Some(idx);
+            let has_kids = n.is_dir
+                && (kids.get(&idx).is_some_and(|c| !c.is_empty())
+                    || self.sidebar_extra.contains_key(&idx)
+                    || n.dirs > 0
+                    || (file_host && n.files > 0));
+            (
+                name,
+                n.is_dir,
+                n.size,
+                has_kids,
+                self.sidebar_expanded.contains(&idx),
+            )
+        };
+        let selected = self.selected == Some(idx);
+        let is_view = self.view_root == idx;
+
+        // Unique id per node — virtualized rows reuse auto-ids otherwise and clicks desync.
+        ui.push_id(idx, |ui| {
+            let row_w = ui.available_width();
+            let resp = ui.allocate_response(Vec2::new(row_w, SIDEBAR_ROW_HEIGHT), Sense::click());
+            let row_rect = resp.rect;
+            // Intersect with the scroll viewport so a jump-scroll cannot paint over the menubar.
+            let paint_clip = clip.intersect(ui.clip_rect()).intersect(row_rect);
+            let painter = ui.painter().with_clip_rect(paint_clip);
+            if selected {
+                painter.rect_filled(row_rect, 2.0, Color32::from_rgb(180, 205, 240));
+            } else if is_view && is_dir {
+                painter.rect_filled(row_rect, 2.0, Color32::from_rgb(228, 232, 240));
+            }
+
+            let indent = depth as f32 * 12.0;
+            let expand_rect = Rect::from_min_size(
+                Pos2::new(row_rect.min.x + indent, row_rect.min.y),
+                Vec2::new(14.0, SIDEBAR_ROW_HEIGHT),
+            );
+
+            ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+                ui.set_clip_rect(paint_clip);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(SIDEBAR_ROW_HEIGHT);
+                    ui.add_space(indent);
+                    if is_dir {
+                        let marker = if !has_kids {
+                            " "
+                        } else if expanded {
+                            "▼"
+                        } else {
+                            "▶"
+                        };
+                        ui.add(egui::Label::new(marker).selectable(false));
+                    } else {
+                        ui.add_space(14.0);
+                    }
+
+                    let mut text = egui::RichText::new(&name).small();
+                    if is_dir {
+                        text = text.strong();
+                    }
+                    if selected {
+                        text = text.color(Color32::from_rgb(10, 40, 100));
+                    } else if is_view && is_dir {
+                        text = text.color(Color32::from_rgb(20, 90, 180));
+                    }
+                    ui.add(egui::Label::new(text).selectable(false));
+                    ui.label(
+                        egui::RichText::new(scan::fmt_size(size))
+                            .small()
+                            .weak()
+                            .monospace(),
+                    );
+                });
+            });
+
+            let click_on_expand = resp
+                .interact_pointer_pos()
+                .is_some_and(|p| is_dir && has_kids && expand_rect.contains(p));
+
+            // Same gestures as the treemap: click selects, double-click activates.
+            if resp.clicked() {
+                if click_on_expand {
+                    if expanded {
+                        self.sidebar_expanded.remove(&idx);
+                    } else {
+                        self.ensure_sidebar_extra(idx);
+                        self.sidebar_expanded.insert(idx);
+                    }
+                } else {
+                    self.select_node(Some(idx));
+                }
+            }
+            if resp.double_clicked() && !click_on_expand {
+                self.activate_node(idx, ctx);
+            }
+            if resp.secondary_clicked() {
+                self.select_node(Some(idx));
+            }
+            resp.context_menu(|ui| {
+                if self.selected != Some(idx) {
+                    self.select_node(Some(idx));
+                }
+                self.fill_item_context_menu(ui, ctx);
+            });
+        });
+    }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -827,6 +1339,12 @@ impl SpaceApp {
                 }
             });
             ui.menu_button(egui::RichText::new("View").color(Color32::BLACK), |ui| {
+                let mut show_side = self.settings.show_sidebar;
+                if ui.checkbox(&mut show_side, "Folder tree").changed() {
+                    self.settings.show_sidebar = show_side;
+                    self.settings.save();
+                }
+                ui.separator();
                 if ui.add_enabled(self.can(Cmd::ZoomIn), egui::Button::new("Zoom In")).clicked() {
                     self.run(Cmd::ZoomIn, &ctx);
                     ui.close();
@@ -942,7 +1460,7 @@ impl SpaceApp {
         let origin = rect.min;
         let (w, h) = (rect.width().floor() as i32, rect.height().floor() as i32);
 
-        let Some(tree) = &self.tree else {
+        if self.tree.is_none() {
             painter.rect_filled(rect, 4.0, Color32::from_rgb(236, 236, 240));
             if self.scan.is_none() {
                 painter.text(
@@ -954,15 +1472,18 @@ impl SpaceApp {
                 );
             }
             return;
-        };
+        }
 
         let key = (w, h, self.view_root, self.settings.density, self.settings.bias, self.show_free, self.tree_gen);
         if self.layout_key != Some(key) {
             self.hover = None;
-            self.placed = layout::layout(tree, self.view_root, w, h, &self.params());
+            let params = self.params();
+            let view_root = self.view_root;
+            self.placed = layout::layout(self.tree.as_ref().unwrap(), view_root, w, h, &params);
             self.layout_key = Some(key);
         }
 
+        let tree = self.tree.as_ref().unwrap();
         painter.rect_filled(rect, 0.0, Color32::from_rgb(245, 245, 247));
 
         let mut anim_t = None;
@@ -1031,25 +1552,23 @@ impl SpaceApp {
             .and_then(|pi| self.placed.get(pi))
             .and_then(|p| p.node)
             .filter(|&n| n < tree.nodes.len());
-        let is_dir = hovered_node.map(|n| tree.nodes[n].is_dir && !tree.nodes[n].is_free);
         let is_free = hovered_node.is_some_and(|n| tree.nodes[n].is_free);
         if resp.clicked() {
-            // Toggle: click the selected item again to clear selection.
+            // Click empty clears; click the current selection toggles off (same as before).
             let next = match hovered_node {
                 Some(n) if self.selected == Some(n) => None,
                 other => other,
             };
-            self.set_selected(next);
+            self.select_node(next);
         } else if resp.secondary_clicked() {
-            self.set_selected(hovered_node);
+            self.select_node(hovered_node);
         }
         if resp.double_clicked() {
             if let Some(n) = hovered_node {
-                self.set_selected(Some(n));
-                if is_dir == Some(true) {
-                    self.run(Cmd::ZoomIn, &ctx);
-                } else if !is_free {
-                    self.run(Cmd::Run, &ctx);
+                if is_free {
+                    self.select_node(Some(n));
+                } else {
+                    self.activate_node(n, &ctx);
                 }
             }
         }
@@ -1057,42 +1576,7 @@ impl SpaceApp {
             self.run(Cmd::ZoomOut, &ctx);
         }
 
-        resp.context_menu(|ui| {
-            ui.set_min_width(170.0);
-            let items: [(Cmd, &str); 5] = [
-                (Cmd::ZoomIn, "Zoom In"),
-                (Cmd::ZoomOut, "Zoom Out"),
-                (Cmd::ZoomFull, "Zoom Full"),
-                (Cmd::Run, "Run / Open"),
-                (Cmd::Delete, "Delete"),
-            ];
-            for (cmd, label) in items {
-                if ui.add_enabled(self.can(cmd), egui::Button::new(label)).clicked() {
-                    self.run(cmd, &ctx);
-                    ui.close();
-                }
-            }
-            ui.separator();
-            if ui.button("Open Drive...").clicked() {
-                self.run(Cmd::Open, &ctx);
-                ui.close();
-            }
-            if ui.button("Rescan Drive").clicked() {
-                self.run(Cmd::Reload, &ctx);
-                ui.close();
-            }
-            let mut sf = self.show_free;
-            if ui.checkbox(&mut sf, "Show Free Space").clicked() {
-                self.run(Cmd::FreeSpace, &ctx);
-                ui.close();
-            }
-            ui.separator();
-            if ui.add_enabled(self.selected.is_some(), egui::Button::new("Properties...")).clicked() {
-                self.props_seq = self.next_dlg_seq();
-                self.properties = self.selected;
-                ui.close();
-            }
-        });
+        resp.context_menu(|ui| self.fill_item_context_menu(ui, &ctx));
 
         // name and info tips
         if anim_t.is_some() || egui::Popup::is_any_open(&ctx) {
@@ -1460,8 +1944,9 @@ impl SpaceApp {
                     });
                 });
                 ui.add_space(6.0);
-                ui.label("Bigger boxes use more space. Click a box to select it,");
+                ui.label("Bigger boxes use more space. Click to select (map or folder tree),");
                 ui.label("double-click a folder to zoom in, right-click for more.");
+                ui.label("View → Folder tree (or the toolbar pane button) shows the hierarchy.");
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new("What you can scan").font(FontId::new(13.0, FontFamily::Name("bold".into()))),
@@ -1680,7 +2165,7 @@ impl SpaceApp {
             if self.find_hit.is_some() {
                 self.clear_find();
             } else {
-                self.set_selected(None);
+                self.select_node(None);
             }
         }
     }
@@ -1738,6 +2223,15 @@ impl eframe::App for SpaceApp {
                     .stroke(Stroke::new(1.0, Color32::from_rgb(190, 190, 190))),
             )
             .show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::top("toolbar")
+            .exact_size(26.0)
+            .frame(
+                Frame::NONE
+                    .fill(Color32::from_rgb(232, 232, 236))
+                    .inner_margin(Margin::symmetric(4, 2))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(200, 200, 208))),
+            )
+            .show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status")
             .exact_size(18.0)
             .frame(
@@ -1747,6 +2241,24 @@ impl eframe::App for SpaceApp {
                     .stroke(Stroke::new(1.0, Color32::from_rgb(210, 210, 216))),
             )
             .show(ui, |ui| self.status_bar(ui));
+
+        if self.settings.show_sidebar {
+            // Lay out before the sidebar so it can mirror treemap tiles on the same frame
+            // (left panel runs before CentralPanel::map).
+            self.prefetch_layout_for_sidebar(ui);
+            egui::Panel::left("folder_tree")
+                .resizable(true)
+                .default_size(260.0)
+                .size_range(160.0..=520.0)
+                .frame(
+                    Frame::NONE
+                        .fill(Color32::from_rgb(248, 248, 250))
+                        .inner_margin(Margin::same(4))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(200, 200, 208))),
+                )
+                .show(ui, |ui| self.folder_tree_panel(ui));
+        }
+
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::from_rgb(250, 250, 252)).inner_margin(Margin::same(4)))
             .show(ui, |ui| {
@@ -2117,6 +2629,70 @@ fn scan_anim(p: &egui::Painter, r: Rect, time: f64) {
     p.circle_filled(c, 9.0, Color32::from_rgba_unmultiplied(255, 255, 160, 160));
     p.circle_stroke(c, 9.0, Stroke::new(2.0, BLACK));
     p.line_segment([c + Vec2::new(6.5, 6.5), c + Vec2::new(14.0, 14.0)], Stroke::new(3.0, Color32::from_rgb(160, 0, 0)));
+}
+
+/// Largest `cap` files under a folder (children are already size-sorted). Bounded scan.
+fn list_sidebar_files(tree: &Tree, idx: usize, cap: usize) -> Vec<usize> {
+    if cap == 0 || idx >= tree.nodes.len() {
+        return Vec::new();
+    }
+    let children = &tree.nodes[idx].children;
+    let mut v = Vec::with_capacity(cap.min(children.len()));
+    for &c in children.iter().take(cap.saturating_mul(8).max(256)) {
+        if v.len() >= cap {
+            break;
+        }
+        if c < tree.nodes.len() && !tree.nodes[c].is_dir && !tree.nodes[c].is_free {
+            v.push(c);
+        }
+    }
+    v
+}
+
+/// Largest `cap` child folders by size — used only when expanding a folder the treemap has not opened.
+fn top_folders_by_size(tree: &Tree, idx: usize, cap: usize) -> Vec<usize> {
+    if cap == 0 || idx >= tree.nodes.len() {
+        return Vec::new();
+    }
+    let children = &tree.nodes[idx].children;
+    // Children are already largest-first; take the first `cap` directories.
+    // Bound the scan so a folder of millions of files cannot hitch the UI.
+    let mut v = Vec::with_capacity(cap.min(children.len()));
+    for &c in children.iter().take(cap.saturating_mul(8).max(256)) {
+        if v.len() >= cap {
+            break;
+        }
+        if c < tree.nodes.len() && tree.nodes[c].is_dir && !tree.nodes[c].is_free {
+            v.push(c);
+        }
+    }
+    v
+}
+
+/// Left-sidebar layout toggle (rounded frame with a left strip), matching the toolbar glyph.
+fn draw_sidebar_icon(p: &egui::Painter, r: Rect, active: bool) {
+    let pad = 3.0;
+    let inner = r.shrink(pad);
+    let stroke = Stroke::new(1.25, if active { Color32::from_rgb(30, 60, 120) } else { DKSHADOW });
+    let fill = if active {
+        Color32::from_rgb(210, 225, 245)
+    } else {
+        Color32::from_rgb(250, 250, 252)
+    };
+    p.rect_filled(inner, 3.0, fill);
+    p.rect_stroke(inner, 3.0, stroke, StrokeKind::Outside);
+    let split_x = inner.left() + inner.width() * 0.32;
+    p.line_segment(
+        [Pos2::new(split_x, inner.top() + 1.0), Pos2::new(split_x, inner.bottom() - 1.0)],
+        stroke,
+    );
+    if active {
+        p.rect_filled(
+            Rect::from_min_max(inner.min, Pos2::new(split_x, inner.bottom())),
+            2.0,
+            Color32::from_rgb(180, 200, 230),
+        );
+    }
 }
 
 /// Small hand-drawn toolbar icons (our own artwork, same ideas as the original's buttons).
