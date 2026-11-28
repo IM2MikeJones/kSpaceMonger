@@ -37,8 +37,10 @@ else
   exit 1
 fi
 test -f "$WIN_AGENT"
-# Dev / local discovery: same folder as the Linux GUI binary
+# Dev / local discovery: same folder as the Linux GUI binary + version sidecar
 cp "$WIN_AGENT" "$ROOT/target/release/ksm-agent.exe"
+printf '%s' "$VERSION" > "$ROOT/target/release/ksm-agent.exe.ver"
+printf '%s' "$VERSION" > "${WIN_AGENT}.ver"
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
@@ -61,11 +63,14 @@ mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib/kspacemonger" "$APPDIR/usr/share/app
 cp "$BIN" "$APPDIR/usr/bin/kSpaceMonger"
 cp "$AGENT" "$APPDIR/usr/lib/kspacemonger/ksm-agent"
 cp "$WIN_AGENT" "$APPDIR/usr/lib/kspacemonger/ksm-agent.exe"
+printf '%s' "$VERSION" > "$APPDIR/usr/lib/kspacemonger/ksm-agent.exe.ver"
 # Also next to the GUI binary so current_exe().parent()/ksm-agent resolves in AppImage
 cp "$AGENT" "$APPDIR/usr/bin/ksm-agent"
 cp "$WIN_AGENT" "$APPDIR/usr/bin/ksm-agent.exe"
+printf '%s' "$VERSION" > "$APPDIR/usr/bin/ksm-agent.exe.ver"
 chmod 755 "$APPDIR/usr/bin/kSpaceMonger" "$APPDIR/usr/bin/ksm-agent" "$APPDIR/usr/lib/kspacemonger/ksm-agent"
-chmod 644 "$APPDIR/usr/bin/ksm-agent.exe" "$APPDIR/usr/lib/kspacemonger/ksm-agent.exe" || true
+chmod 644 "$APPDIR/usr/bin/ksm-agent.exe" "$APPDIR/usr/lib/kspacemonger/ksm-agent.exe" \
+  "$APPDIR/usr/bin/ksm-agent.exe.ver" "$APPDIR/usr/lib/kspacemonger/ksm-agent.exe.ver" || true
 cp "$PKG/${DESKTOP_ID}.desktop" "$APPDIR/usr/share/applications/${DESKTOP_ID}.desktop"
 stage_icons "$APPDIR/usr/share/icons"
 
@@ -106,11 +111,14 @@ mkdir -p "$DEB_ROOT/DEBIAN" \
 cp "$BIN" "$DEB_ROOT/usr/bin/kSpaceMonger"
 cp "$AGENT" "$DEB_ROOT/usr/lib/kspacemonger/ksm-agent"
 cp "$WIN_AGENT" "$DEB_ROOT/usr/lib/kspacemonger/ksm-agent.exe"
+printf '%s' "$VERSION" > "$DEB_ROOT/usr/lib/kspacemonger/ksm-agent.exe.ver"
 # Symlink-style copy next to GUI for deploy discovery
 cp "$AGENT" "$DEB_ROOT/usr/bin/ksm-agent"
 cp "$WIN_AGENT" "$DEB_ROOT/usr/bin/ksm-agent.exe"
+printf '%s' "$VERSION" > "$DEB_ROOT/usr/bin/ksm-agent.exe.ver"
 chmod 755 "$DEB_ROOT/usr/bin/kSpaceMonger" "$DEB_ROOT/usr/bin/ksm-agent" "$DEB_ROOT/usr/lib/kspacemonger/ksm-agent"
-chmod 644 "$DEB_ROOT/usr/bin/ksm-agent.exe" "$DEB_ROOT/usr/lib/kspacemonger/ksm-agent.exe" || true
+chmod 644 "$DEB_ROOT/usr/bin/ksm-agent.exe" "$DEB_ROOT/usr/lib/kspacemonger/ksm-agent.exe" \
+  "$DEB_ROOT/usr/bin/ksm-agent.exe.ver" "$DEB_ROOT/usr/lib/kspacemonger/ksm-agent.exe.ver" || true
 cp "$PKG/${DESKTOP_ID}.desktop" "$DEB_ROOT/usr/share/applications/${DESKTOP_ID}.desktop"
 # .deb only: absolute path so Kickoff does not depend on PATH quirks
 sed -i \
